@@ -5,7 +5,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Kilo"
 #property link      ""
-#property version   "2.00"
+#property version   "2.10"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -22,8 +22,8 @@ input int      InpSlippage       = 10;    // Max slippage in points
 input ulong    InpMagicNumber    = 123456;// Magic number
 
 input group "=== Strategy ==="
-input int      InpFastEMA        = 25;    // Fast EMA period
-input int      InpSlowEMA        = 55;    // Slow EMA period
+input int      InpFastEMA        = 15;    // Fast EMA period (cross mode)
+input int      InpSlowEMA        = 45;    // Slow EMA period (cross mode)
 input int      InpRSIPeriod      = 14;    // RSI period
 input int      InpRSIOverbought  = 70;    // RSI overbought
 input int      InpRSIOversold    = 30;    // RSI oversold
@@ -35,32 +35,35 @@ input double   InpATRTPMul       = 3.0;   // TP = ATR * multiplier
 input int      InpFixedSL        = 800;   // Fixed SL points (if ATR off)
 input int      InpFixedTP        = 1600;  // Fixed TP points (if ATR off)
 
+input group "=== Entry Modes ==="
+input enum     InpEntryMode      = 2;     // 0=cross, 1=rsi_extreme, 2=both
+input int      InpAggFastEMA     = 5;     // Fast EMA (aggressive mode)
+input int      InpAggSlowEMA     = 12;    // Slow EMA (aggressive mode)
+input int      InpMaxPositions   = 3;     // Max concurrent positions (0=unlimited)
+input bool     InpAllowReverse   = true;  // Close opposite & reverse on signal
+input int      InpCooldownBars   = 0;     // Min bars between trades (0=off)
+
 input group "=== Exit ==="
 input int      InpTrailingStop   = 400;   // Trailing stop points (0=off)
 input int      InpTrailingStep   = 100;   // Trailing step points
 input int      InpBreakEven      = 600;   // BreakEven trigger points (0=off)
 input int      InpBreakEvenPlus  = 50;    // BreakEven offset points
-input int      InpTimeExitMin    = 0;     // Close position after N bars (0=off)
-input int      InpCloseHour      = 22;    // Hour to close all positions (server)
+input int      InpTimeExitBars   = 0;     // Close after N bars (0=off)
+input int      InpCloseHour      = 22;    // Hour to close all (server)
 input bool     InpCloseAllEOD    = false; // Close all at InpCloseHour
 
 input group "=== Time / Session Filter ==="
 input bool     InpUseSession     = true;  // Enable session filter
-input ENUM_TIMEFRAMES InpSessTF  = PERIOD_H1; // Session chart (not used, informational)
-input bool     InpLondon         = true;  // London session 07-16
-input bool     InpNY             = true;  // NY session 12-21
-input bool     InpOverlapOnly    = false; // Only London/NY overlap 12-16
+input bool     InpLondon         = true;  // London 07-16
+input bool     InpNY             = true;  // NY 12-21
+input bool     InpOverlapOnly    = false; // Only overlap 12-16
 input bool     InpNoAsian        = true;  // Block Asian 00-07
 
 input group "=== Daily Circuit Breakers ==="
-input bool     InpUseDailyLimits = true;  // Enable daily loss/profit limits
+input bool     InpUseDailyLimits = true;  // Enable daily limits
 input double   InpMaxDailyLoss   = 200.0; // Max daily loss ($), 0=off
 input double   InpDailyProfit    = 500.0; // Daily profit target ($), 0=off
-input int      InpMaxTradesDay   = 10;    // Max trades per day, 0=off
-
-input group "=== Trade Spacing ==="
-input int      InpCooldownBars   = 2;     // Min bars between trades (0=off)
-input int      InpMinBarsBetween = 5;     // Min bars since last signal
+input int      InpMaxTradesDay   = 20;    // Max trades per day, 0=off
 
 //====================================================================
 // GLOBALS
@@ -72,6 +75,8 @@ int               hFastEMA;
 int               hSlowEMA;
 int               hRSI;
 int               hATR;
+int               hAggFast;
+int               hAggSlow;
 
 datetime          gLastBar   = 0;
 datetime          gLastTradeBar = 0;
@@ -94,20 +99,23 @@ int OnInit()
 
    posInfo.Select(_Symbol);
 
-   hFastEMA = iMA(_Symbol, InpTF, InpFastEMA, 0, MODE_EMA, PRICE_CLOSE);
-   hSlowEMA = iMA(_Symbol, InpTF, InpSlowEMA, 0, MODE_EMA, PRICE_CLOSE);
-   hRSI     = iRSI(_Symbol, InpTF, InpRSIPeriod, PRICE_CLOSE);
-   hATR     = iATR(_Symbol, InpTF, InrATRPeriod);
+   hFastEMA  = iMA(_Symbol, InpTF, InpFastEMA,  0, MODE_EMA, PRICE_CLOSE);
+   hSlowEMA  = iMA(_Symbol, InpTF, InpSlowEMA,  0, MODE_EMA, PRICE_CLOSE);
+   hRSI      = iRSI(_Symbol, InpTF, InpRSIPeriod, PRICE_CLOSE);
+   hATR      = iATR(_Symbol, InpTF, InrATRPeriod);
+   hAggFast  = iMA(_Symbol, InpTF, InpAggFastEMA, 0, MODE_EMA, PRICE_CLOSE);
+   hAggSlow  = iMA(_Symbol, InpTF, InpAggSlowEMA, 0, MODE_EMA, PRICE_CLOSE);
 
    if(hFastEMA == INVALID_HANDLE || hSlowEMA == INVALID_HANDLE ||
-      hRSI == INVALID_HANDLE || hATR == INVALID_HANDLE)
+      hRSI == INVALID_HANDLE || hATR == INVALID_HANDLE ||
+      hAggFast == INVALID_HANDLE || hAggSlow == INVALID_HANDLE)
    {
       Print("XAUUSD_Scalper_Pro: Failed to create indicator handles");
       return(INIT_FAILED);
    }
 
    gInitialized = true;
-   Print("XAUUSD_Scalper_Pro initialized | Symbol: ", _Symbol,
+   Print("XAUUSD_Scalper_Pro v2.10 initialized | Symbol: ", _Symbol,
          " | Digits: ", _Digits, " | Point: ", _Point,
          " | Magic: ", InpMagicNumber);
    return(INIT_SUCCEEDED);
@@ -122,6 +130,8 @@ void OnDeinit(const int reason)
    IndicatorRelease(hSlowEMA);
    IndicatorRelease(hRSI);
    IndicatorRelease(hATR);
+   IndicatorRelease(hAggFast);
+   IndicatorRelease(hAggSlow);
    gInitialized = false;
 }
 
@@ -132,17 +142,13 @@ void OnTick()
 {
    if(!gInitialized) return;
 
-   //--- Reset daily counters on new day
    ResetDailyCounters();
 
-   //--- Session / time filter
    if(!IsTradeTimeAllowed()) return;
 
-   //--- Spread filter
    long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
    if(spread > InpMaxSpread) return;
 
-   //--- Daily circuit breakers
    if(InpUseDailyLimits)
    {
       if(InpMaxDailyLoss > 0 && gDailyPnL <= -InpMaxDailyLoss) return;
@@ -150,7 +156,6 @@ void OnTick()
       if(InpMaxTradesDay > 0 && gTradesToday >= InpMaxTradesDay) return;
    }
 
-   //--- Close all at end-of-day hour
    if(InpCloseAllEOD)
    {
       MqlDateTime dt;
@@ -159,50 +164,66 @@ void OnTick()
          CloseAllPositions();
    }
 
-   //--- Manage open positions
    ManagePositions();
 
-   //--- New-bar signal detection only
    datetime barTime = iTime(_Symbol, InpTF, 0);
    if(barTime == gLastBar) return;
    gLastBar = barTime;
 
-   //--- One position at a time
-   if(CountPositions(InpMagicNumber) > 0) return;
+   //--- Position count check
+   int posCount = CountPositions(InpMagicNumber);
+   if(InpMaxPositions > 0 && posCount >= InpMaxPositions) return;
 
-   //--- Cooldown since last trade
+   //--- Cooldown
    if(InpCooldownBars > 0 && gLastTradeBarIndex >= 0)
    {
-      int barsSince = (int)(iBarShift(_Symbol, InpTF, gLastTradeBar) - iBarShift(_Symbol, InpTF, barTime));
+      int barsSince = (int)(iBarShift(_Symbol, InpTF, gLastTradeBar) -
+                           iBarShift(_Symbol, InpTF, barTime));
       if(barsSince < InpCooldownBars) return;
    }
 
-   //--- Warmup
-   int barsNeeded = MathMax(InpSlowEMA, MathMax(InpRSIPeriod, InrATRPeriod)) + 5;
+   int barsNeeded = MathMax(MathMax(InpSlowEMA, InpAggSlowEMA),
+                            MathMax(InpRSIPeriod, InrATRPeriod)) + 5;
    if(Bars(_Symbol, InpTF) < barsNeeded) return;
 
-   //--- Copy indicator buffers
-   double fastEMA[], slowEMA[], rsi[], atr[];
+   double fastEMA[], slowEMA[], rsi[], atr[], aggFast[], aggSlow[];
    ArraySetAsSeries(fastEMA, true);
    ArraySetAsSeries(slowEMA, true);
    ArraySetAsSeries(rsi, true);
    ArraySetAsSeries(atr, true);
+   ArraySetAsSeries(aggFast, true);
+   ArraySetAsSeries(aggSlow, true);
 
-   if(CopyBuffer(hFastEMA, 0, 0, 3, fastEMA) < 3) return;
-   if(CopyBuffer(hSlowEMA, 0, 0, 3, slowEMA) < 3) return;
-   if(CopyBuffer(hRSI,     0, 0, 3, rsi)     < 3) return;
-   if(CopyBuffer(hATR,     0, 0, 3, atr)     < 3) return;
+   if(CopyBuffer(hFastEMA,  0, 0, 3, fastEMA)  < 3) return;
+   if(CopyBuffer(hSlowEMA,  0, 0, 3, slowEMA)  < 3) return;
+   if(CopyBuffer(hRSI,      0, 0, 3, rsi)      < 3) return;
+   if(CopyBuffer(hATR,      0, 0, 3, atr)      < 3) return;
+   if(CopyBuffer(hAggFast,  0, 0, 3, aggFast)  < 3) return;
+   if(CopyBuffer(hAggSlow,  0, 0, 3, aggSlow)  < 3) return;
 
-   //--- Signal: EMA cross + RSI filter
-   bool buyCross  = (fastEMA[1] <= slowEMA[1]) && (fastEMA[0] > slowEMA[0]);
-   bool sellCross = (fastEMA[1] >= slowEMA[1]) && (fastEMA[0] < slowEMA[0]);
+   //--- Signal detection
+   bool crossBuy  = (fastEMA[1] <= slowEMA[1]) && (fastEMA[0] > slowEMA[0]);
+   bool crossSell = (fastEMA[1] >= slowEMA[1]) && (fastEMA[0] < slowEMA[0]);
 
-   bool buyOk  = buyCross  && (rsi[0] < (double)InpRSIOverbought);
-   bool sellOk = sellCross && (rsi[0] > (double)InpRSIOversold);
+   bool rsiBuy  = (rsi[0] < (double)InpRSIOversold)  && (aggFast[0] > aggSlow[0]);
+   bool rsiSell = (rsi[0] > (double)InpRSIOverbought) && (aggFast[0] < aggSlow[0]);
+
+   bool buyOk  = false;
+   bool sellOk = false;
+
+   if(InpEntryMode == 0 || InpEntryMode == 2)
+   {
+      if(crossBuy && rsi[0] < (double)InpRSIOverbought) buyOk = true;
+      if(crossSell && rsi[0] > (double)InpRSIOversold) sellOk = true;
+   }
+   if(InpEntryMode == 1 || InpEntryMode == 2)
+   {
+      if(rsiBuy)  buyOk = true;
+      if(rsiSell) sellOk = true;
+   }
 
    if(!buyOk && !sellOk) return;
 
-   //--- Lot size
    double lot = CalculateLot();
    if(lot <= 0) return;
    lot = NormalizeLot(lot);
@@ -211,7 +232,6 @@ void OnTick()
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double atrVal = atr[0];
 
-   //--- Dynamic SL/TP (ATR or fixed, spread-adaptive)
    double slDist, tpDist;
    if(InpUseATR && atrVal > 0)
    {
@@ -224,13 +244,20 @@ void OnTick()
       tpDist = InpFixedTP * _Point;
    }
 
-   //--- Spread-adaptive: widen SL/TP when spread is large relative to ATR
+   //--- Spread-adaptive widening
    double spreadPts = (double)spread * _Point;
    double spreadRatio = (atrVal > 0) ? spreadPts / atrVal : 1.0;
-   if(spreadRatio > 0.5) // spread more than half of ATR -> widen
+   if(spreadRatio > 0.5)
    {
       slDist *= 1.5;
       tpDist *= 1.5;
+   }
+
+   //--- Reverse: close opposite positions first
+   if(InpAllowReverse)
+   {
+      if(buyOk)  CloseOpposite(POSITION_TYPE_SELL);
+      if(sellOk) CloseOpposite(POSITION_TYPE_BUY);
    }
 
    double sl, tp;
@@ -239,15 +266,13 @@ void OnTick()
       sl = NormalizePrice(ask - slDist);
       tp = NormalizePrice(ask + tpDist);
       if(!IsSLValid(POSITION_TYPE_BUY, sl, ask)) return;
-      Print("XAUUSD_Scalper_Pro: BUY | lot=", lot, " ask=", ask, " sl=", sl, " tp=", tp, " atr=", atrVal);
       trade.Buy(lot, _Symbol, ask, sl, tp, "XAUUSD Scalper Pro BUY");
    }
-   else if(sellOk)
+   if(sellOk)
    {
       sl = NormalizePrice(bid + slDist);
       tp = NormalizePrice(bid - tpDist);
       if(!IsSLValid(POSITION_TYPE_SELL, sl, bid)) return;
-      Print("XAUUSD_Scalper_Pro: SELL | lot=", lot, " bid=", bid, " sl=", sl, " tp=", tp, " atr=", atrVal);
       trade.Sell(lot, _Symbol, bid, sl, tp, "XAUUSD Scalper Pro SELL");
    }
 
@@ -257,7 +282,25 @@ void OnTick()
 }
 
 //+------------------------------------------------------------------+
-//| Reset daily PnL / trade counters                                 |
+//| Close all opposite-type positions                                |
+//+------------------------------------------------------------------+
+void CloseOpposite(ENUM_POSITION_TYPE keepType)
+{
+   ENUM_POSITION_TYPE closeType = (keepType == POSITION_TYPE_BUY) ?
+                                  POSITION_TYPE_SELL : POSITION_TYPE_BUY;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+      if((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) != closeType) continue;
+      trade.PositionClose(ticket);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Reset daily counters                                             |
 //+------------------------------------------------------------------+
 void ResetDailyCounters()
 {
@@ -274,7 +317,7 @@ void ResetDailyCounters()
 }
 
 //+------------------------------------------------------------------+
-//| Manage open positions: trailing + breakeven + time exit          |
+//| Manage open positions                                            |
 //+------------------------------------------------------------------+
 void ManagePositions()
 {
@@ -341,11 +384,12 @@ void ManagePositions()
          }
       }
 
-      //--- Time-based exit: close after N bars
-      if(InpTimeExitMin > 0)
+      //--- Time-based exit
+      if(InpTimeExitBars > 0)
       {
-         int barsElapsed = (int)(iBarShift(_Symbol, InpTF, openTime) - iBarShift(_Symbol, InpTF, TimeCurrent()));
-         if(barsElapsed >= InpTimeExitMin)
+         int barsElapsed = (int)(iBarShift(_Symbol, InpTF, openTime) -
+                                 iBarShift(_Symbol, InpTF, TimeCurrent()));
+         if(barsElapsed >= InpTimeExitBars)
          {
             trade.PositionClose(ticket);
             continue;
@@ -355,7 +399,7 @@ void ManagePositions()
 }
 
 //+------------------------------------------------------------------+
-//| Close all positions for this magic number                        |
+//| Close all positions                                              |
 //+------------------------------------------------------------------+
 void CloseAllPositions()
 {
@@ -461,9 +505,7 @@ bool IsTradeTimeAllowed()
 
    bool londonOk = InpLondon && hour >= 7 && hour < 16;
    bool nyOk     = InpNY    && hour >= 12 && hour < 21;
-   bool asianBlocked = InpNoAsian && hour >= 0 && hour < 7;
-
-   if(asianBlocked) return false;
+   if(InpNoAsian && hour >= 0 && hour < 7) return false;
    return (londonOk || nyOk);
 }
 
@@ -482,7 +524,6 @@ void OnTradeTransaction(const MqlTradeTransaction& trans,
    {
       Print("XAUUSD_Scalper_Pro: Order failed. retcode=", trans.retcode);
    }
-   // Track daily PnL on position close
    if(trans.type == TRADE_TRANSACTION_POSITION_CLOSED &&
       trans.order == request.order)
    {
@@ -490,8 +531,6 @@ void OnTradeTransaction(const MqlTradeTransaction& trans,
    }
 }
 
-//+------------------------------------------------------------------+
-//| Helper: trade return description                                 |
 //+------------------------------------------------------------------+
 string GetLastErrorDescription(int code)
 {

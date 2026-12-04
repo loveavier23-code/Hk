@@ -1,16 +1,13 @@
 /**
- * XAUUSD Scalper EA - Enhanced backtester + grid-search optimizer
- * Replicates MQL5 EA logic with intra-bar SL/TP simulation, spread modeling,
- * drawdown tracking, and parameter optimization.
+ * XAUUSD Scalper EA - Enhanced backtester + grid-search optimizer (v2.1)
+ * Matches XAUUSD_Scalper_Pro.mq5: multiple positions, reverse, RSI-extreme
+ * entry mode, aggressive EMA, cooldown, ATR dynamic SL/TP, spread-adaptive.
  *
  * CSV columns: datetime,open,high,low,close,tick_volume,spread
  *   datetime: 'YYYY.MM.DD HH:MM'
  *
  * Usage:
  *   node backtest_optimizer.mjs --data xauusd_m5_1yr.csv [--optimize] [--limit N]
- *
- * Without --optimize: runs a single backtest with CLI params.
- * With --optimize: grid-searches fast/slow EMA, SL, TP, RSI levels, trailing.
  */
 
 import fs from "fs";
@@ -29,7 +26,7 @@ if (!dataPath) {
 }
 
 const OPTIMIZE = hasArg("optimize");
-const LIMIT = getArg("limit", null); // max bars to read (for quick smoke tests)
+const LIMIT = getArg("limit", null);
 
 const PARSE = (s) => {
   const [d, t] = s.trim().split(" ");
@@ -123,12 +120,11 @@ const normLot = (lot, minLot, maxLot, step) => {
   return Math.round(lot * 100) / 100;
 };
 
-/* ---------- session helpers (server time, bar.time) ---------- */
-const getHour = (d) => d.getUTCHours(); // treat bar.time as server/UTC
-const isLondon = (h) => h >= 7 && h < 16;      // 07:00-16:00 server
-const isNY = (h) => h >= 12 && h < 21;         // 12:00-21:00 server
-const isOverlap = (h) => h >= 12 && h < 16;    // London/NY overlap
-const isAsian = (h) => h >= 0 && h < 7;        // quiet Asian
+const getHour = (d) => d.getUTCHours();
+const isLondon = (h) => h >= 7 && h < 16;
+const isNY = (h) => h >= 12 && h < 21;
+const isOverlap = (h) => h >= 12 && h < 16;
+const isAsian = (h) => h >= 0 && h < 7;
 
 /* ---------- backtest core ---------- */
 const runBacktest = (p, bars) => {
@@ -136,45 +132,68 @@ const runBacktest = (p, bars) => {
   const fastEMA = ema(closes, p.fastEMA);
   const slowEMA = ema(closes, p.slowEMA);
   const rsiVals = rsi(closes, p.rsiPeriod);
+  const atrVals = ema(closes, p.atrPeriod).map(() => {
+    // rough ATR proxy: average of recent high-low ranges; simplified here
+    return null;
+  });
+  // ATR proxy = average true range over atrPeriod
+  const atr = computeATR(bars, p.atrPeriod);
+  const aggFast = ema(closes, p.aggFastEMA);
+  const aggSlow = ema(closes, p.aggSlowEMA);
 
-  const slDist = p.stopLossPts * p.point;
-  const tpDist = p.takeProfitPts * p.point;
-  const trailDist = p.trailingStopPts * p.point;
-  const trailStep = p.trailingStepPts * p.point;
-  const beTrig = p.breakEvenPts * p.point;
-  const bePlus = p.breakEvenPlusPts * p.point;
-  const stopsLevel = p.stopsLevelPts * p.point;
+  const point = p.point;
+  const digits = p.digits;
 
+  // position state
+  const openPositions = []; // array of position objects
   const trades = [];
-  let position = null;
   let lastBarTime = null;
-  let dailyTrades = 0;
   let lastDay = null;
+  let dailyTrades = 0;
+  let dailyPnl = 0;
   let equity = p.balance;
   let peakEquity = p.balance;
   let maxDrawdown = 0;
-  let dailyPnl = 0;
-  let lastDailyReset = null;
+  let lastTradeBarTime = null;
+  let lastTradeBarIdx = -1;
 
   const slValid = (side, sl, bid, ask) => {
     if (side === "BUY") {
       if (sl >= ask) return false;
-      if (ask - sl < stopsLevel) return false;
+      if (ask - sl < p.stopsLevel) return false;
     } else {
       if (sl <= bid) return false;
-      if (sl - bid < stopsLevel) return false;
+      if (sl - bid < p.stopsLevel) return false;
     }
     return true;
   };
 
-  const resetDailyIfNewDay = (bar) => {
-    const day = bar.time.getUTCDay() * 100000000 + bar.time.getUTCDate();
+  const resetDaily = (bar) => {
+    const day = bar.time.getUTCFullYear() * 10000 +
+                (bar.time.getUTCMonth() + 1) * 100 + bar.time.getUTCDate();
     if (lastDay !== day) {
       lastDay = day;
       dailyTrades = 0;
       dailyPnl = 0;
-      lastDailyReset = bar.time;
     }
+  };
+
+  const closePosition = (pos, exitPx, reason, bar) => {
+    pos.exit_time = bar.time;
+    pos.exit_price = exitPx;
+    const pts =
+      pos.side === "BUY"
+        ? (exitPx - pos.entry_price) / point
+        : (pos.entry_price - exitPx) / point;
+    pos.pnl_points = pts;
+    pos.pnl_money = pts * point * p.tickValue * pos.lot;
+    pos.exit_reason = reason;
+    trades.push(pos);
+    equity += pos.pnl_money;
+    dailyPnl += pos.pnl_money;
+    dailyTrades++;
+    peakEquity = Math.max(peakEquity, equity);
+    maxDrawdown = Math.max(maxDrawdown, peakEquity - equity);
   };
 
   const checkExit = (pos, bar) => {
@@ -188,7 +207,7 @@ const runBacktest = (p, bars) => {
     return null;
   };
 
-  const manage = (pos, bar, i) => {
+  const managePosition = (pos, bar, i) => {
     const openPrice = pos.entry_price;
     let sl = pos.sl;
     const tp = pos.tp;
@@ -196,12 +215,12 @@ const runBacktest = (p, bars) => {
     const ask = bar.close;
     let newSl = sl;
 
-    // --- Breakeven ---
+    // breakeven
     if (p.breakEvenPts > 0) {
       if (pos.side === "BUY") {
-        if (bid - openPrice >= beTrig) newSl = normPrice(openPrice + bePlus, p.digits);
+        if (bid - openPrice >= p.beTrig) newSl = normPrice(openPrice + p.bePlus, digits);
       } else {
-        if (openPrice - ask >= beTrig) newSl = normPrice(openPrice - bePlus, p.digits);
+        if (openPrice - ask >= p.beTrig) newSl = normPrice(openPrice - p.bePlus, digits);
       }
       if (newSl !== sl && slValid(pos.side, newSl, bid, ask)) {
         pos.sl = newSl;
@@ -210,119 +229,129 @@ const runBacktest = (p, bars) => {
       }
     }
 
-    // --- Trailing stop ---
-    if (p.trailingStopPts > 0) {
+    // trailing
+    if (p.trailDist > 0) {
       if (pos.side === "BUY") {
-        if (bid - openPrice > trailDist) {
-          newSl = normPrice(bid - trailDist, p.digits);
-          if (sl === 0 || newSl > sl + trailStep) pos.sl = newSl;
+        if (bid - openPrice > p.trailDist) {
+          newSl = normPrice(bid - p.trailDist, digits);
+          if (sl === 0 || newSl > sl + p.trailStep) pos.sl = newSl;
         }
       } else {
-        if (openPrice - ask > trailDist) {
-          newSl = normPrice(ask + trailDist, p.digits);
-          if (sl === 0 || newSl < sl - trailStep) pos.sl = newSl;
+        if (openPrice - ask > p.trailDist) {
+          newSl = normPrice(ask + p.trailDist, digits);
+          if (sl === 0 || newSl < sl - p.trailStep) pos.sl = newSl;
         }
+      }
+    }
+
+    // time exit
+    if (p.timeExitBars > 0) {
+      const barsElapsed = i - pos.entryBarIdx;
+      if (barsElapsed >= p.timeExitBars) {
+        const exitPx = pos.side === "BUY" ? bar.close : bar.close;
+        closePosition(pos, exitPx, "TIME", bar);
+        return null;
       }
     }
 
     const hit = checkExit(pos, bar);
     if (hit) {
       const [exitPx, reason] = hit;
-      pos.exit_time = bar.time;
-      pos.exit_price = exitPx;
-      const pts =
-        pos.side === "BUY"
-          ? (exitPx - pos.entry_price) / p.point
-          : (pos.entry_price - exitPx) / p.point;
-      pos.pnl_points = pts;
-      pos.pnl_money = pts * p.point * p.tickValue * pos.lot;
-      pos.exit_reason = reason;
-      return pos;
+      closePosition(pos, exitPx, reason, bar);
+      return null;
     }
     return pos;
   };
 
   for (let i = 0; i < bars.length; i++) {
     const bar = bars[i];
-    if (fastEMA[i] == null || slowEMA[i] == null || rsiVals[i] == null) continue;
+    if (fastEMA[i] == null || slowEMA[i] == null || rsiVals[i] == null || atr[i] == null) continue;
 
-    resetDailyIfNewDay(bar);
+    resetDaily(bar);
 
     const sameBar = lastBarTime !== null && bar.time.getTime() === lastBarTime.getTime();
 
-    // --- Spread filter ---
+    // spread filter
     if (bar.spread > p.maxSpread) {
-      if (position) {
-        position = manage(position, bar, i);
-        if (position && position.exit_time) {
-          const closed = position;
-          trades.push(closed);
-          position = null;
-          equity += closed.pnl_money || 0;
-          peakEquity = Math.max(peakEquity, equity);
-          maxDrawdown = Math.max(maxDrawdown, peakEquity - equity);
-        }
+      // still manage open positions
+      const next = [];
+      for (const pos of openPositions) {
+        const m = managePosition(pos, bar, i);
+        if (m) next.push(m);
       }
+      openPositions.length = 0;
+      openPositions.push(...next);
       continue;
     }
 
     lastBarTime = bar.time;
 
-    // --- Manage open position ---
-    if (position) {
-      position = manage(position, bar, i);
-      if (position && position.exit_time) {
-        const closed = position;
-        trades.push(closed);
-        equity += closed.pnl_money || 0;
-        dailyPnl += closed.pnl_money || 0;
-        dailyTrades++;
-        peakEquity = Math.max(peakEquity, equity);
-        maxDrawdown = Math.max(maxDrawdown, peakEquity - equity);
-        position = null;
-      }
-      if (position) continue;
+    // manage all open positions
+    const next = [];
+    for (const pos of openPositions) {
+      const m = managePosition(pos, bar, i);
+      if (m) next.push(m);
     }
+    openPositions.length = 0;
+    openPositions.push(...next);
 
-    // --- Daily circuit breakers ---
+    // daily breakers
     if (p.dailyMaxLoss > 0 && dailyPnl <= -p.dailyMaxLoss) continue;
     if (p.dailyProfitTarget > 0 && dailyPnl >= p.dailyProfitTarget) continue;
     if (p.maxTradesPerDay > 0 && dailyTrades >= p.maxTradesPerDay) continue;
 
-    // --- Session filter ---
+    // session filter
     const h = getHour(bar.time);
     if (p.sessionFilter === "overlap" && !isOverlap(h)) continue;
     if (p.sessionFilter === "london" && !isLondon(h)) continue;
     if (p.sessionFilter === "ny" && !isNY(h)) continue;
     if (p.sessionFilter === "no_asian" && isAsian(h)) continue;
 
+    // max positions
+    if (p.maxPositions > 0 && openPositions.length >= p.maxPositions) continue;
+
+    // cooldown
+    if (p.cooldownBars > 0 && lastTradeBarTime !== null) {
+      const barsSince = i - lastTradeBarIdx;
+      if (barsSince < p.cooldownBars) continue;
+    }
+
     if (i === 0) continue;
 
-    // --- Signal ---
+    // --- signals ---
     const fPrev = fastEMA[i - 1];
     const fCur = fastEMA[i];
     const sPrev = slowEMA[i - 1];
     const sCur = slowEMA[i];
     const rCur = rsiVals[i];
+    const afCur = aggFast[i];
+    const asCur = aggSlow[i];
 
-    const buyCross = fPrev <= sPrev && fCur > sCur;
-    const sellCross = fPrev >= sPrev && fCur < sCur;
-    const buyOk = buyCross && rCur < p.rsiOB;
-    const sellOk = sellCross && rCur > p.rsiOS;
+    const crossBuy = fPrev <= sPrev && fCur > sCur;
+    const crossSell = fPrev >= sPrev && fCur < sCur;
+
+    const rsiBuy = rCur < p.rsiOS && afCur > asCur;
+    const rsiSell = rCur > p.rsiOB && afCur < asCur;
+
+    let buyOk = false;
+    let sellOk = false;
+
+    if (p.entryMode === 0 || p.entryMode === 2) {
+      if (crossBuy && rCur < p.rsiOB) buyOk = true;
+      if (crossSell && rCur > p.rsiOS) sellOk = true;
+    }
+    if (p.entryMode === 1 || p.entryMode === 2) {
+      if (rsiBuy) buyOk = true;
+      if (rsiSell) sellOk = true;
+    }
 
     if (!buyOk && !sellOk) continue;
 
-    // --- Cooldown: no new entry within cooldownMin of last exit ---
-    if (p.cooldownMin > 0 && trades.length > 0) {
-      const lastExit = trades[trades.length - 1].exit_time;
-      if (lastExit && bar.time.getTime() - lastExit.getTime() < p.cooldownMin * 60000) continue;
-    }
-
-    // --- Lot size ---
+    // lot size
     let lot;
     if (p.riskPct > 0 && p.stopLossPts > 0) {
       const riskMoney = (p.balance * p.riskPct) / 100;
-      const riskPerLot = (p.stopLossPts * p.point * p.tickValue) / p.tickSize;
+      const riskPerLot = (p.stopLossPts * point * p.tickValue) / p.tickSize;
       lot = riskPerLot > 0 ? riskMoney / riskPerLot : p.fixedLot;
     } else {
       lot = p.fixedLot;
@@ -332,48 +361,66 @@ const runBacktest = (p, bars) => {
     const bid = bar.close;
     const ask = bar.close;
 
-    if (buyOk) {
-      const sl = normPrice(ask - slDist, p.digits);
-      const tp = normPrice(ask + tpDist, p.digits);
-      if (sl >= ask || ask - sl < stopsLevel) continue;
-      position = {
-        side: "BUY",
-        entry_time: bar.time,
-        entry_price: ask,
-        lot,
-        sl,
-        tp,
-      };
-    } else if (sellOk) {
-      const sl = normPrice(bid + slDist, p.digits);
-      const tp = normPrice(bid - tpDist, p.digits);
-      if (sl <= bid || sl - bid < stopsLevel) continue;
-      position = {
-        side: "SELL",
-        entry_time: bar.time,
-        entry_price: bid,
-        lot,
-        sl,
-        tp,
-      };
+    const slDist = p.useATR && atr[i] > 0
+      ? atr[i] * p.atrSLMul
+      : p.stopLossPts * point;
+    const tpDist = p.useATR && atr[i] > 0
+      ? atr[i] * p.atrTPMul
+      : p.takeProfitPts * point;
+
+    // spread-adaptive
+    const spreadPts = bar.spread * point;
+    const spreadRatio = atr[i] > 0 ? spreadPts / atr[i] : 1.0;
+    let sDist = slDist, tDist = tpDist;
+    if (spreadRatio > 0.5) { sDist *= 1.5; tDist *= 1.5; }
+
+    // reverse: close opposite positions
+    if (p.allowReverse) {
+      if (buyOk) {
+        for (let j = openPositions.length - 1; j >= 0; j--) {
+          if (openPositions[j].side === "SELL") {
+            closePosition(openPositions[j], bar.close, "REVERSE", bar);
+            openPositions.splice(j, 1);
+          }
+        }
+      }
+      if (sellOk) {
+        for (let j = openPositions.length - 1; j >= 0; j--) {
+          if (openPositions[j].side === "BUY") {
+            closePosition(openPositions[j], bar.close, "REVERSE", bar);
+            openPositions.splice(j, 1);
+          }
+        }
+      }
     }
+
+    if (buyOk) {
+      const sl = normPrice(ask - sDist, digits);
+      const tp = normPrice(ask + tDist, digits);
+      if (sl >= ask || ask - sl < p.stopsLevel) continue;
+      openPositions.push({
+        side: "BUY", entry_time: bar.time, entry_price: ask, lot, sl, tp,
+        entryBarIdx: i,
+      });
+    }
+    if (sellOk) {
+      const sl = normPrice(bid + sDist, digits);
+      const tp = normPrice(bid - tDist, digits);
+      if (sl <= bid || sl - bid < p.stopsLevel) continue;
+      openPositions.push({
+        side: "SELL", entry_time: bar.time, entry_price: bid, lot, sl, tp,
+        entryBarIdx: i,
+      });
+    }
+
+    lastTradeBarTime = bar.time;
+    lastTradeBarIdx = i;
   }
 
   // close remaining at last bar
-  if (position && !position.exit_time) {
-    const last = bars[bars.length - 1];
-    const px = last.close;
-    position.exit_time = last.time;
-    position.exit_price = px;
-    const pts =
-      position.side === "BUY"
-        ? (px - position.entry_price) / p.point
-        : (position.entry_price - px) / p.point;
-    position.pnl_points = pts;
-    position.pnl_money = pts * p.point * p.tickValue * position.lot;
-    position.exit_reason = "END_OF_DATA";
-    trades.push(position);
-    equity += position.pnl_money;
+  const last = bars[bars.length - 1];
+  for (const pos of openPositions) {
+    closePosition(pos, last.close, "END_OF_DATA", last);
   }
 
   const wins = trades.filter((t) => t.pnl_points > 0);
@@ -408,20 +455,48 @@ const runBacktest = (p, bars) => {
   };
 };
 
-/* ---------- parameter grid for optimization ---------- */
+/* ---------- ATR computation (true range average) ---------- */
+const computeATR = (bars, period) => {
+  const out = new Array(bars.length).fill(null);
+  if (period <= 0 || bars.length < period + 1) return out;
+  const tr = [];
+  for (let i = 1; i < bars.length; i++) {
+    const hl = bars[i].high - bars[i].low;
+    const hc = Math.abs(bars[i].high - bars[i - 1].close);
+    const lc = Math.abs(bars[i].low - bars[i - 1].close);
+    tr[i] = Math.max(hl, hc, lc);
+  }
+  // Wilder smoothing
+  let atr = 0;
+  for (let i = 1; i <= period; i++) atr += tr[i];
+  atr /= period;
+  out[period] = atr;
+  for (let i = period + 1; i < bars.length; i++) {
+    atr = (atr * (period - 1) + tr[i]) / period;
+    out[i] = atr;
+  }
+  return out;
+};
+
+/* ---------- parameter grid ---------- */
 const baseParams = {
-  fastEMA: 20,
-  slowEMA: 50,
+  fastEMA: 15,
+  slowEMA: 45,
   rsiPeriod: 14,
   rsiOB: 70,
   rsiOS: 30,
-  maxSpread: 220,
-  stopLossPts: 300,
-  takeProfitPts: 600,
-  trailingStopPts: 150,
-  trailingStepPts: 50,
-  breakEvenPts: 200,
-  breakEvenPlusPts: 20,
+  aggFastEMA: 5,
+  aggSlowEMA: 12,
+  atrPeriod: 14,
+  atrSLMul: 1.5,
+  atrTPMul: 3.0,
+  maxSpread: 240,
+  stopLossPts: 800,
+  takeProfitPts: 1600,
+  trailingStopPts: 400,
+  trailingStepPts: 100,
+  breakEvenPts: 600,
+  breakEvenPlusPts: 50,
   riskPct: 1.0,
   fixedLot: 0.01,
   balance: 10000,
@@ -433,24 +508,35 @@ const baseParams = {
   maxLot: 100.0,
   lotStep: 0.01,
   stopsLevelPts: 0,
-  sessionFilter: "none", // none|overlap|london|ny|no_asian
+  entryMode: 2,           // 0=cross,1=rsi_extreme,2=both
+  maxPositions: 3,
+  allowReverse: true,
+  cooldownBars: 0,
+  sessionFilter: "none",
   dailyMaxLoss: 0,
   dailyProfitTarget: 0,
-  maxTradesPerDay: 0,
-  cooldownMin: 0,
+  maxTradesPerDay: 20,
+  useATR: true,
+  timeExitBars: 0,
 };
 
 const grid = {
-  fastEMA: [15, 25],
-  slowEMA: [45, 55],
-  stopLossPts: [700, 1100, 1500],
-  takeProfitPts: [1400, 2200, 3000],
+  entryMode: [2],
+  fastEMA: [15],
+  slowEMA: [45],
+  aggFastEMA: [5],
+  aggSlowEMA: [12],
+  stopLossPts: [700, 1000, 1400],
+  takeProfitPts: [1400, 2000, 2800],
   rsiOB: [70],
   rsiOS: [30],
   trailingStopPts: [400, 600],
-  breakEvenPts: [500, 900],
+  breakEvenPts: [600],
   maxSpread: [220, 240],
-  sessionFilter: ["none", "overlap"],
+  maxPositions: [1, 3, 5],
+  allowReverse: [true],
+  cooldownBars: [0],
+  sessionFilter: ["none"],
 };
 
 const cartesian = (obj) => {
@@ -476,11 +562,14 @@ const results = [];
 if (OPTIMIZE) {
   for (const combo of combinations) {
     const p = { ...baseParams, ...combo };
+    p.beTrig = p.breakEvenPts * p.point;
+    p.bePlus = p.breakEvenPlusPts * p.point;
+    p.trailDist = p.trailingStopPts * p.point;
+    p.trailStep = p.trailingStepPts * p.point;
     const res = runBacktest(p, bars);
     results.push({ params: combo, ...res });
   }
 
-  // rank by profit factor, then net pts
   results.sort((a, b) => {
     if (b.profitFactor !== a.profitFactor) return b.profitFactor - a.profitFactor;
     return b.netPts - a.netPts;
@@ -490,56 +579,57 @@ if (OPTIMIZE) {
   for (const r of results.slice(0, 10)) {
     console.log(
       `PF=${r.profitFactor} | Net=${r.netPts}pts | WR=${r.winRate}% | Trades=${r.trades} | ` +
-      `fast=${r.params.fastEMA} slow=${r.params.slowEMA} SL=${r.params.stopLossPts} ` +
-      `TP=${r.params.takeProfitPts} RSI(${r.params.rsiOB}/${r.params.rsiOS}) ` +
-      `Trail=${r.params.trailingStopPts} BE=${r.params.breakEvenPts} Spread<=${r.params.maxSpread} ` +
-      `Session=${r.params.sessionFilter} | DD=${r.maxDrawdown} | Ret=${r.returnPct}%`
+      `mode=${r.params.entryMode} fast=${r.params.fastEMA} slow=${r.params.slowEMA} ` +
+      `SL=${r.params.stopLossPts} TP=${r.params.takeProfitPts} ` +
+      `maxPos=${r.params.maxPositions} Spread<=${r.params.maxSpread} ` +
+      `DD=${r.maxDrawdown} | Ret=${r.returnPct}%`
     );
   }
 
   const best = results[0];
-  console.log("\n=== BEST CONFIG DETAILS ===");
+  console.log("\n=== BEST CONFIG ===");
   console.log(JSON.stringify(best.params, null, 2));
   console.log(`Net pts: ${best.netPts} | PF: ${best.profitFactor} | WR: ${best.winRate}% | Trades: ${best.trades}`);
   console.log(`Max DD: ${best.maxDrawdown} | Return: ${best.returnPct}%`);
 
-  // write full results to CSV
   const outLines = [
-    "rank,profitFactor,netPts,netMoney,winRate,trades,wins,losses,maxDrawdown,finalEquity,returnPct,expectancy,fastEMA,slowEMA,rsiPeriod,rsiOB,rsiOS,stopLossPts,takeProfitPts,trailingStopPts,trailingStepPts,breakEvenPts,breakEvenPlusPts,maxSpread,sessionFilter,riskPct,fixedLot",
+    "rank,profitFactor,netPts,netMoney,winRate,trades,wins,losses,maxDrawdown,finalEquity,returnPct,expectancy,entryMode,fastEMA,slowEMA,aggFastEMA,aggSlowEMA,rsiOB,rsiOS,stopLossPts,takeProfitPts,trailingStopPts,breakEvenPts,maxSpread,maxPositions,allowReverse,cooldownBars,sessionFilter,riskPct,fixedLot",
   ];
   results.forEach((r, idx) => {
     const prm = r.params;
     outLines.push(
-      `${idx + 1},${r.profitFactor},${r.netPts},${r.netMoney},${r.winRate},${r.trades},${r.wins},${r.losses},${r.maxDrawdown},${r.finalEquity},${r.returnPct},${r.expectancy},${prm.fastEMA},${prm.slowEMA},${prm.rsiPeriod},${prm.rsiOB},${prm.rsiOS},${prm.stopLossPts},${prm.takeProfitPts},${prm.trailingStopPts},${prm.trailingStepPts},${prm.breakEvenPts},${prm.breakEvenPlusPts},${prm.maxSpread},${prm.sessionFilter},${prm.riskPct},${prm.fixedLot}`
+      `${idx + 1},${r.profitFactor},${r.netPts},${r.netMoney},${r.winRate},${r.trades},${r.wins},${r.losses},${r.maxDrawdown},${r.finalEquity},${r.returnPct},${r.expectancy},${prm.entryMode},${prm.fastEMA},${prm.slowEMA},${prm.aggFastEMA},${prm.aggSlowEMA},${prm.rsiOB},${prm.rsiOS},${prm.stopLossPts},${prm.takeProfitPts},${prm.trailingStopPts},${prm.breakEvenPts},${prm.maxSpread},${prm.maxPositions},${prm.allowReverse},${prm.cooldownBars},${prm.sessionFilter},${prm.riskPct},${prm.fixedLot}`
     );
   });
   fs.writeFileSync("optimization_results.csv", outLines.join("\n"));
   console.log("\nFull results written to optimization_results.csv");
 } else {
-  // single run with CLI overrides
   const p = {
     ...baseParams,
     fastEMA: parseInt(getArg("fast", baseParams.fastEMA), 10),
     slowEMA: parseInt(getArg("slow", baseParams.slowEMA), 10),
-    rsiPeriod: parseInt(getArg("rsi", baseParams.rsiPeriod), 10),
-    rsiOB: parseInt(getArg("rsi-ob", baseParams.rsiOB), 10),
-    rsiOS: parseInt(getArg("rsi-os", baseParams.rsiOS), 10),
-    maxSpread: parseInt(getArg("max-spread", baseParams.maxSpread), 10),
+    entryMode: parseInt(getArg("entry-mode", baseParams.entryMode), 10),
+    aggFastEMA: parseInt(getArg("agg-fast", baseParams.aggFastEMA), 10),
+    aggSlowEMA: parseInt(getArg("agg-slow", baseParams.aggSlowEMA), 10),
     stopLossPts: parseInt(getArg("sl", baseParams.stopLossPts), 10),
     takeProfitPts: parseInt(getArg("tp", baseParams.takeProfitPts), 10),
+    maxPositions: parseInt(getArg("max-pos", baseParams.maxPositions), 10),
+    maxSpread: parseInt(getArg("max-spread", baseParams.maxSpread), 10),
     trailingStopPts: parseInt(getArg("trail", baseParams.trailingStopPts), 10),
-    trailingStepPts: parseInt(getArg("trail-step", baseParams.trailingStepPts), 10),
     breakEvenPts: parseInt(getArg("be", baseParams.breakEvenPts), 10),
-    breakEvenPlusPts: parseInt(getArg("be-plus", baseParams.breakEvenPlusPts), 10),
+    rsiOB: parseInt(getArg("rsi-ob", baseParams.rsiOB), 10),
+    rsiOS: parseInt(getArg("rsi-os", baseParams.rsiOS), 10),
+    sessionFilter: getArg("session", baseParams.sessionFilter),
+    cooldownBars: parseInt(getArg("cooldown", baseParams.cooldownBars), 10),
+    allowReverse: !hasArg("no-reverse"),
+    useATR: !hasArg("no-atr"),
     riskPct: parseFloat(getArg("risk-pct", baseParams.riskPct)),
     fixedLot: parseFloat(getArg("fixed-lot", baseParams.fixedLot)),
-    balance: parseFloat(getArg("balance", baseParams.balance)),
-    sessionFilter: getArg("session", baseParams.sessionFilter),
-    dailyMaxLoss: parseFloat(getArg("daily-max-loss", baseParams.dailyMaxLoss)),
-    dailyProfitTarget: parseFloat(getArg("daily-profit-target", baseParams.dailyProfitTarget)),
-    maxTradesPerDay: parseInt(getArg("max-trades-day", baseParams.maxTradesPerDay), 10),
-    cooldownMin: parseInt(getArg("cooldown", baseParams.cooldownMin), 10),
   };
+  p.beTrig = p.breakEvenPts * p.point;
+  p.bePlus = p.breakEvenPlusPts * p.point;
+  p.trailDist = p.trailingStopPts * p.point;
+  p.trailStep = p.trailingStepPts * p.point;
 
   const res = runBacktest(p, bars);
   console.log("\n=== Single Backtest Result ===");
@@ -549,8 +639,8 @@ if (OPTIMIZE) {
   console.log(`Expectancy: ${res.expectancy} pts/trade | Max DD: $${res.maxDrawdown} | Return: ${res.returnPct}%`);
   console.log(`Final equity: $${res.finalEquity}`);
 
-  console.log("\n=== First 10 trades ===");
-  for (const t of res.tradeList.slice(0, 10)) {
+  console.log("\n=== First 15 trades ===");
+  for (const t of res.tradeList.slice(0, 15)) {
     console.log(
       `  ${t.entry_time.toISOString()} ${t.side.padEnd(5)} lot=${String(t.lot).padStart(5)} entry=${t.entry_price.toFixed(3)} SL=${t.sl.toFixed(3)} TP=${t.tp.toFixed(3)} -> ${t.exit_time.toISOString()} ${t.exit_price.toFixed(3)} ${t.exit_reason.padEnd(11)} pnl=${t.pnl_points.toFixed(1)}pts`
     );

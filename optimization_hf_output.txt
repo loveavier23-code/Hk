@@ -1,0 +1,38 @@
+Loaded 105120 bars from 2025-01-01T00:00:00.000Z to 2025-12-31T23:55:00.000Z
+Grid size: 108 combinations
+
+=== Top 10 Optimized Configs (ranked by profit factor) ===
+PF=1.05 | Net=2647pts | WR=31.78% | Trades=900 | mode=2 fast=15 slow=45 SL=700 TP=1400 maxPos=5 Spread<=220 DD=0.48 | Ret=0.00%
+PF=1.05 | Net=2647pts | WR=31.78% | Trades=900 | mode=2 fast=15 slow=45 SL=700 TP=1400 maxPos=5 Spread<=220 DD=0.48 | Ret=0.00%
+PF=1.05 | Net=2647pts | WR=31.78% | Trades=900 | mode=2 fast=15 slow=45 SL=700 TP=2000 maxPos=5 Spread<=220 DD=0.48 | Ret=0.00%
+PF=1.05 | Net=2647pts | WR=31.78% | Trades=900 | mode=2 fast=15 slow=45 SL=700 TP=2000 maxPos=5 Spread<=220 DD=0.48 | Ret=0.00%
+PF=1.05 | Net=2647pts | WR=31.78% | Trades=900 | mode=2 fast=15 slow=45 SL=700 TP=2800 maxPos=5 Spread<=220 DD=0.48 | Ret=0.00%
+PF=1.05 | Net=2647pts | WR=31.78% | Trades=900 | mode=2 fast=15 slow=45 SL=700 TP=2800 maxPos=5 Spread<=220 DD=0.48 | Ret=0.00%
+PF=1.05 | Net=2647pts | WR=31.78% | Trades=900 | mode=2 fast=15 slow=45 SL=1000 TP=1400 maxPos=5 Spread<=220 DD=0.34 | Ret=0.00%
+PF=1.05 | Net=2647pts | WR=31.78% | Trades=900 | mode=2 fast=15 slow=45 SL=1000 TP=1400 maxPos=5 Spread<=220 DD=0.34 | Ret=0.00%
+PF=1.05 | Net=2647pts | WR=31.78% | Trades=900 | mode=2 fast=15 slow=45 SL=1000 TP=2000 maxPos=5 Spread<=220 DD=0.34 | Ret=0.00%
+PF=1.05 | Net=2647pts | WR=31.78% | Trades=900 | mode=2 fast=15 slow=45 SL=1000 TP=2000 maxPos=5 Spread<=220 DD=0.34 | Ret=0.00%
+
+=== BEST CONFIG ===
+{
+  "entryMode": 2,
+  "fastEMA": 15,
+  "slowEMA": 45,
+  "aggFastEMA": 5,
+  "aggSlowEMA": 12,
+  "stopLossPts": 700,
+  "takeProfitPts": 1400,
+  "rsiOB": 70,
+  "rsiOS": 30,
+  "trailingStopPts": 400,
+  "breakEvenPts": 600,
+  "maxSpread": 220,
+  "maxPositions": 5,
+  "allowReverse": true,
+  "cooldownBars": 0,
+  "sessionFilter": "none"
+}
+Net pts: 2647 | PF: 1.05 | WR: 31.78% | Trades: 900
+Max DD: 0.48 | Return: 0.00%
+
+Full results written to optimization_results.csv
